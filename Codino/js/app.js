@@ -3092,10 +3092,7 @@
             </div>
           </div>
 
-          <label class="sync-scenario-label">
-            <input type="checkbox" name="auto_publish" checked>
-            <div><b>انتشار خودکار در فصل پس از ساخت</b><small>اگر فعال باشد، سؤال‌های جدید بلافاصله در کنار سایر سؤال‌های همان فصل نمایش داده می‌شوند.</small></div>
-          </label>
+          <p class="dim">سؤال‌ها به‌صورت پیش‌نویس ذخیره می‌شوند. برای انتشار هر سؤال، پیش‌نمایش آن را باز کنید و «تأیید و انتشار» را بزنید.</p>
 
           <div class="ai-gen-actions">
             <button class="btn btn-primary" type="submit" id="adm-ai-submit" ${profiles.length ? "" : "disabled"}>${ico("sparkles")} شروع تولید سؤال</button>
@@ -3124,6 +3121,116 @@
     const progTxt = $("#adm-ai-progress-txt", host);
     const doneWrap = $("#adm-ai-done", host);
 
+    // Codino AI review v1
+    const publishing = new Set();
+
+    function drawResults(ids) {
+      const byId = new Map((adminUi.data?.items || []).map(x => [String(x.id), x]));
+      doneWrap.hidden = false;
+      doneWrap.innerHTML = ids.map((id, i) => {
+        const item = byId.get(String(id));
+        return `<article class="card" style="padding:14px;margin-bottom:10px;overflow-wrap:anywhere">
+          <div class="row" style="flex-wrap:wrap;gap:8px">
+            <strong style="flex:1 1 12rem">${fa(i + 1)}. ${esc(item?.title || "سؤال تولیدشده")}</strong>
+            ${item ? diffBadge(item.level) : ""}
+            <span data-state class="badge ${item?.live ? "badge-success" : "badge-warn"}">
+              ${item ? (item.live ? "منتشرشده" : "پیش‌نویس") : "نیاز به بررسی"}
+            </span>
+            <button type="button" class="btn btn-sm btn-outline" data-preview="${i}">
+              ${ico("eye")} پیش‌نمایش
+            </button>
+          </div>
+        </article>`;
+      }).join("") + `<button type="button" class="btn btn-sm btn-ghost" id="ai-go-list">مدیریت در فهرست سؤالات</button>`;
+
+      $$("[data-preview]", doneWrap).forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const id = ids[Number(btn.dataset.preview)];
+          if (btn.disabled || publishing.has(id)) return;
+          btn.disabled = true;
+          try {
+            const q = await api(`/api/admin/question/${encodeURIComponent(id)}`);
+            if (!btn.isConnected) return;
+            if (!q || String(q.id) !== String(id) || !q.body || !q.category) {
+              throw new Error("اطلاعات سؤال کامل نیست.");
+            }
+            const state = $("[data-state]", btn.closest("article"));
+            const setLive = live => {
+              state.className = "badge " + (live ? "badge-success" : "badge-warn");
+              state.textContent = live ? "منتشرشده" : "پیش‌نویس";
+              const item = byId.get(String(id));
+              if (item) item.live = live;
+            };
+            setLive(q.live);
+            const cases = Array.isArray(q.cases) ? q.cases : [];
+            const test = c => `<div class="card" style="padding:12px;margin:8px 0">
+              <small>ورودی</small><pre dir="ltr" style="white-space:pre-wrap">${esc(formatScalarList(c.inputs || []))}</pre>
+              <small>خروجی مورد انتظار</small><pre dir="ltr" style="white-space:pre-wrap">${esc(formatScalarList(c.outputs || []))}</pre>
+            </div>`;
+            const m = openModal(`
+              <h2>پیش‌نمایش سؤال</h2>
+              <div style="max-height:55vh;overflow:auto;overflow-wrap:anywhere;padding:4px">
+                <h3>${esc(q.title)}</h3>
+                <div class="row" style="flex-wrap:wrap">
+                  <span class="tag">${esc(getServerCatName(q.category) || q.category)}</span>
+                  ${diffBadge(q.level)}
+                </div>
+                <p class="studio-statement" style="white-space:pre-wrap">${esc(q.body)}</p>
+                ${cases.length ? `<h4>نمونه</h4>${test(cases[0])}` : ""}
+                ${cases.length > 1 ? `<details><summary>آزمون‌های پنهان برای مدیر (${fa(cases.length-1)})</summary>
+                  ${cases.slice(1).map(test).join("")}</details>` : ""}
+              </div>
+              <div class="form-error" role="alert" data-error hidden></div>
+              <div class="row" style="justify-content:flex-end;flex-wrap:wrap;margin-top:16px">
+                <button class="btn btn-outline" type="button" data-back>بازگشت</button>
+                ${q.live ? '<span class="badge badge-success">منتشرشده</span>' :
+                  '<button class="btn btn-primary" type="button" data-approve>تأیید و انتشار</button>'}
+              </div>`, {wide:true});
+            $("[data-back]", m.el).addEventListener("click", m.close);
+            const approve = $("[data-approve]", m.el);
+            const error = $("[data-error]", m.el);
+            approve?.addEventListener("click", async () => {
+              if (approve.disabled || publishing.has(id)) return;
+              publishing.add(id);
+              approve.disabled = true;
+              error.hidden = true;
+              try {
+                const latest = await api(`/api/admin/question/${encodeURIComponent(id)}`);
+                if (!approve.isConnected) return;
+                if (latest.live || ["id","version","category","title","body","level","cases"]
+                    .some(k => JSON.stringify(q[k]) !== JSON.stringify(latest[k]))) {
+                  setLive(latest.live);
+                  error.textContent = "وضعیت یا محتوای سؤال تغییر کرده است. پیش‌نمایش را دوباره باز کنید.";
+                  error.hidden = false;
+                  return;
+                }
+                await api("/api/admin/bulk", {method:"POST",
+                  body:{ids:[q.id], action:"publish", category:q.category}});
+                setLive(true);
+                m.close();
+                toast("سؤال منتشر شد", q.title, "success", 3000);
+                await refreshState().catch(() => toast("فهرست را دوباره بارگذاری کنید", "", "warn"));
+              } catch (err) {
+                error.textContent = err.message || "انتشار ناموفق بود.";
+                error.hidden = false;
+                approve.disabled = false;
+                if (!approve.isConnected) toast("خطای انتشار", error.textContent, "error");
+              } finally {
+                publishing.delete(id);
+              }
+            });
+            await m.whenClosed;
+          } catch (err) {
+            toast("پیش‌نمایش باز نشد", err.message, "error");
+          } finally {
+            btn.disabled = false;
+            if (btn.isConnected) btn.focus();
+          }
+        });
+      });
+    }
+
+
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (!profiles.length) return;
@@ -3133,7 +3240,7 @@
       const query = String(fd.get("query") || "").trim();
       const count = Math.max(1, Math.min(8, Number(fd.get("count")) || 1));
       const scenario = Boolean(fd.get("scenario"));
-      const autoPublish = Boolean(fd.get("auto_publish"));
+
 
       if (query.length < 3) { toast("توضیح کوتاه است", "حداقل ۳ کاراکتر وارد کنید.", "warn"); return; }
 
@@ -3167,50 +3274,18 @@
         const createdIds=finalJob.question_ids;
         if(!createdIds?.length)throw new Error("شناسه سؤال دریافت نشد.");
         if(createdIds.length<count)toast("تولید ناقص",fa(createdIds.length)+" سؤال معتبر ذخیره شد.","warn");
-        let publishedNow = false;
-        if (autoPublish && createdIds.length && !cached) {
-          progTxt.textContent = "در حال انتشار سؤال‌های جدید در فصل…";
-          await api("/api/admin/bulk", { method: "POST", body: { ids: createdIds, action: "publish", category } });
-          await loadAdminData();
-          await refreshState();
-          publishedNow = true;
-        }
         progWrap.hidden = true;
-
-        if(cached){
-          statusEl.textContent="درخواست تکراری بود. نتیجهٔ قبلی در فهرست سؤال‌هاست.";
-          return;
-        }
         const targetCh = serverCatToChapterId(category, getServerCatName(category));
         statusEl.className = "ai-gen-status ok";
-        statusEl.textContent = publishedNow
-          ? `${fa(createdIds.length || count)} سؤال ساخته و در فصل منتشر شد.`
-          : `${fa(createdIds.length || count)} سؤال جدید به‌صورت پیش‌نویس ساخته شد.`;
-
-        doneWrap.hidden = false;
-        doneWrap.innerHTML = `<div class="sync-verdict ok">
-          <span>${publishedNow ? "سؤال‌های جدید به فصل اضافه شدند!" : `${fa(createdIds.length || count)} پیش‌نویس جدید آماده بازبینی است.`}</span>
-          ${!publishedNow && createdIds.length ? '<button class="btn btn-sm btn-primary" type="button" id="ai-pub-now">انتشار فوری همه در فصل</button>' : ""}
-          <a class="btn btn-sm btn-outline" href="/#/chapter/${encodeURIComponent(targetCh)}">مشاهده در فصل</a>
-          <button class="btn btn-sm btn-ghost" type="button" id="ai-go-list">مدیریت در فهرست سؤالات</button>
-        </div>`;
-
-        $("#ai-pub-now", doneWrap)?.addEventListener("click", async (e) => {
-          e.currentTarget.disabled = true;
-          try {
-            await api("/api/admin/bulk", { method: "POST", body: { ids: createdIds, action: "publish", category } });
-            await loadAdminData();
-            await refreshState();
-            toast("منتشر شد!", "سؤال‌ها به فصل اضافه شدند.", "success", 3200);
-            paintAdminShell();
-          } catch (err) { e.currentTarget.disabled = false; toast("خطا", err.message, "error"); }
-        });
+        statusEl.textContent = cached ? "نتیجهٔ درخواست قبلی برای بازبینی آماده است." :
+          `${fa(createdIds.length)} سؤال به‌صورت پیش‌نویس ذخیره شد.`;
+        drawResults([...new Set(createdIds)]);
         $("#ai-go-list", doneWrap).addEventListener("click", () => {
           adminUi.qFilter = { q: "", chapter: targetCh, diff: "", status: "all" };
           adminUi.tab = "questions";
           paintAdminShell();
         });
-        toast("تولید موفق!", publishedNow ? "سؤال‌ها به فصل اضافه شدند." : "پیش‌نویس‌ها ذخیره شدند.", "success", 4500);
+
         form.query.value = "";
       } catch (err) {
         clearInterval(ticker);
