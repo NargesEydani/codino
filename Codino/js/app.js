@@ -2945,7 +2945,7 @@
           <p>برای مدیریت همه‌ی تمرین‌ها، تولید سؤال با هوش مصنوعی، کامپایلر C++ و کاربران، با حساب مدیر وارد شوید.</p>
           <form id="admin-login-form" novalidate>
             <label class="admin-field"><span>نام کاربری مدیر</span>
-              <input class="input" name="login" dir="ltr" autocomplete="username" placeholder="narges-aliasghar" required autofocus>
+              <input class="input" name="login" dir="ltr" autocomplete="username" placeholder="نام کاربری مدیر" required autofocus>
             </label>
             <label class="admin-field"><span>رمز عبور مدیر</span>
               <input class="input" type="password" name="password" dir="ltr" autocomplete="current-password" placeholder="رمز عبور مدیر" required>
