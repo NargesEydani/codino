@@ -8,7 +8,10 @@
     return a.length===b.length&&b.every((x,i)=>typeof x==="string"?x===a[i]:Number.isFinite(Number(a[i]))&&Math.abs(Number(a[i])-x)<=Math.max(1e-6,1e-9*Math.max(Math.abs(x),Math.abs(Number(a[i])))));
   }
   const { $, esc, fa, initTheme, api, toast, copyText, sleep, formatScalarList, store } = window.CodinoCommon;
-  const { NODE_SPECS, shapePreviewSvg, FlowchartCanvas } = window.CodinoFlow;
+  const {
+    NODE_SPECS, shapePreviewSvg, FlowchartCanvas,
+    prepareFlowchartGraph, validateFlowchartGraph, friendlyFlowError, bidiHtml, flowTextDir,
+  } = window.CodinoFlow;
   const view = $("#studio-view");
   const subTitle = $("#studio-sub-title");
 
@@ -159,8 +162,8 @@ int main() {
               <b>قالب دستورات قابل اجرا در موتور فلوچارت Codino:</b>
               خواندن ورودی (ورودی/خروجی): <code>input x</code> ·
               چاپ خروجی (ورودی/خروجی): <code>print x + 1</code> ·
-              محاسبه (پردازش): <code>s = s + x</code> ·
-              شرط (شرط): <code>x &gt; 0</code> یا <code>n % 2 == 0</code> (با دو فلش دقیقاً با برچسب <code>بله</code> و <code>خیر</code>)
+              محاسبه (پردازش): <code>s = s + x</code> یا <code>s += x</code> ·
+              شرط (شرط): <code>x &gt; 0</code>، <code>x &gt;= 10</code> یا <code>n % 2 == 0</code> (عملگرهای <code>== != &gt;= &lt;= &gt; &lt;</code>؛ با دو فلش دقیقاً با برچسب <code>بله</code> و <code>خیر</code>)
             </div>
           </div>
         </div>
@@ -303,7 +306,7 @@ int main() {
             ${Object.entries(NODE_SPECS).map(([k, v]) => `<option value="${k}" ${n.type === k ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
           </select>
           <label class="form-label" for="fp-text">دستور / متن بلوک</label>
-          <textarea id="fp-text" class="input flow-textarea" maxlength="200" rows="3" dir="ltr" placeholder="${esc(placeholderMap[n.type] || "")}">${esc(n.text)}</textarea>
+          <textarea id="fp-text" class="input flow-textarea" maxlength="200" rows="3" dir="auto" placeholder="${esc(placeholderMap[n.type] || "")}">${esc(n.text)}</textarea>
           ${n.type === "decision" ? '<div class="flow-prop-note"><p>شرط باید دقیقاً دو فلش خروجی با برچسب‌های <b>بله</b> و <b>خیر</b> داشته باشد.</p></div>' : ""}
           <div class="flow-prop-actions">
             <button class="btn btn-sm btn-primary" type="button" data-prop="connect">اتصال به بلوک دیگر</button>
@@ -331,7 +334,7 @@ int main() {
       const toText = sel.to?.text || NODE_SPECS[sel.to?.type]?.label || "مقصد";
       propsEl.innerHTML = `
         <div class="flow-prop-head"><span class="flow-type-badge">اتصال جهت‌دار</span></div>
-        <div class="flow-edge-route"><span>${esc(fromText)}</span><b>←</b><span>${esc(toText)}</span></div>
+        <div class="flow-edge-route"><span>${bidiHtml(fromText)}</span><b>←</b><span>${bidiHtml(toText)}</span></div>
         <label class="form-label" for="fp-label">برچسب مسیر</label>
         <input id="fp-label" class="input" maxlength="24" value="${esc(e.label)}" placeholder="بله / خیر">
         ${sel.from?.type === "decision" ? `
@@ -389,12 +392,13 @@ int main() {
     });
 
     function buildPayload(parseInputs) {
-      const g = canvas.getData();
+      const g = prepareFlowchartGraph(canvas.getData());
       let inputs = [];
       if (parseInputs) {
-        const raw = normalizeDigits(stdinEl.value).trim();
+        const raw = normalizeDigits(stdinEl.value).replace(/٫/g, ".").trim();
         if (raw) {
           const tokens = raw.split(/[\s,،]+/).filter(Boolean);
+          if (tokens.length > 100) throw new Error("حداکثر ۱۰۰ ورودی عددی برای هر اجرا مجاز است.");
           for (const t of tokens) {
             const num = Number(t);
             if (!Number.isFinite(num)) throw new Error(`ورودی «${t}» عدد معتبر نیست. برای فلوچارت فقط عدد وارد کنید.`);
@@ -413,15 +417,37 @@ int main() {
     function showVerdict(kind, text, showReload = false) {
       verdictEl.hidden = false;
       verdictEl.className = `sync-verdict ${kind}`;
-      verdictEl.innerHTML = `<span>${esc(text)}</span>${showReload ? '<button class="btn btn-sm btn-outline" type="button" id="flow-reload-btn">بارگذاری مجدد تمرین</button>' : ""}`;
+      verdictEl.innerHTML = `<span class="sync-verdict-text">${bidiHtml(text)}</span>${showReload ? '<button class="btn btn-sm btn-outline" type="button" id="flow-reload-btn">بارگذاری مجدد تمرین</button>' : ""}`;
       $("#flow-reload-btn", verdictEl)?.addEventListener("click", () => location.reload());
+    }
+
+    function showOutHtml(html) {
+      outEl.classList.remove("flow-io-rtl", "flow-io-error");
+      outEl.setAttribute("dir", "ltr");
+      outEl.innerHTML = html;
+    }
+
+    function showOutMessage(text, isError = false) {
+      outEl.classList.add("flow-io-rtl");
+      outEl.classList.toggle("flow-io-error", Boolean(isError));
+      outEl.setAttribute("dir", "rtl");
+      outEl.innerHTML = bidiHtml(text);
     }
 
     let busy = false;
     async function executeFlow(mode) {
       if (busy) return;
       let payload;
-      try { payload = buildPayload(mode === "run"); } catch (err) { showVerdict("err", err.message); return; }
+      try {
+        payload = buildPayload(mode === "run");
+        validateFlowchartGraph(payload);
+      } catch (err) {
+        runBadge.textContent = "خطا";
+        const msg = friendlyFlowError(err.message, canvas.getData());
+        showVerdict("err", msg);
+        showOutMessage(msg, true);
+        return;
+      }
       busy = true;
       runBtn.disabled = true;
       submitBtn.disabled = true;
@@ -431,7 +457,8 @@ int main() {
         const res = await api(`/api/exercise/${encodeURIComponent(exerciseId)}/${mode}`, { method: "POST", body: payload });
         if (mode === "run") {
           const outs = Array.isArray(res.outputs) ? res.outputs : [];
-          outEl.innerHTML = outs.length ? window.CodinoCode.highlightData(outs.map(String).join("\n")) : esc("(خروجی چاپ نشد)");
+          if (outs.length) showOutHtml(window.CodinoCode.highlightData(outs.map(String).join("\n")));
+          else showOutMessage("(خروجی چاپ نشد)");
           const steps = Array.isArray(res.steps) ? res.steps : [];
           canvas.setTracedNodes(steps.map((s) => s[0]));
           if (steps.length) {
@@ -439,10 +466,11 @@ int main() {
             traceList.innerHTML = steps.map(([nid, note], idx) => {
               const node = canvas.data.nodes.find((u) => u.id === nid);
               const label = node ? (node.text || NODE_SPECS[node.type]?.label || nid) : nid;
+              const noteDir = note ? flowTextDir(note) : "ltr";
               return `<li data-trace-node="${esc(nid)}">
                 <span class="sync-trace-step-n">${fa(idx + 1)}</span>
-                <span>${esc(label)}</span>
-                ${note ? `<span class="sync-trace-note" style="margin-inline-start:auto">${esc(note)}</span>` : ""}
+                <span class="sync-trace-label">${bidiHtml(label)}</span>
+                ${note ? `<span class="sync-trace-note" dir="${noteDir}" style="margin-inline-start:auto">${bidiHtml(note)}</span>` : ""}
               </li>`;
             }).join("");
             traceList.querySelectorAll("[data-trace-node]").forEach((li) => {
@@ -473,8 +501,9 @@ int main() {
         }
       } catch (err) {
         runBadge.textContent = "خطا";
-        outEl.textContent = err.message;
-        showVerdict("err", err.message, err.status === 409);
+        const msg = friendlyFlowError(err.message, payload);
+        showOutMessage(msg, true);
+        showVerdict("err", msg, err.status === 409);
       } finally {
         busy = false;
         runBtn.disabled = false;
@@ -511,7 +540,7 @@ int main() {
           <h1>${esc(ex.title)}</h1>
           <div class="row" style="margin-top:6px">
             <span class="studio-badge">${esc(ex.category)}</span>
-            <span class="sync-status-pill ${ex.remote ? "ok" : "warn"}">${ex.remote ? "کامپایلر آنلاین (Judge0) فعال" : "اجرای محلی مرورگر (JSCPP)"}</span>
+            <span class="sync-status-pill ${ex.remote ? "ok" : "warn"}">${ex.remote ? "کامپایلر آنلاین (Judge0) فعال" : "ارزیابی محلی در مرورگر (JSCPP)"}</span>
             <span class="dim" style="font-size:.78rem">نسخه ${fa(ex.revision)}</span>
           </div>
         </div>
@@ -530,8 +559,8 @@ int main() {
           <pre class="code-hl" dir="ltr">${window.CodinoCode.highlightData(sampleInput || "(بدون ورودی)")}</pre>
           <h3>خروجی نمونه</h3>
           <pre class="code-hl" dir="ltr">${window.CodinoCode.highlightData(sampleOutput)}</pre>
-          ${ex.remote ? "" : `<details open><summary>نکته‌ی اجرای محلی</summary>
-            <p>در حال حاضر کامپایلر آنلاین Judge0 در پنل مدیریت تنظیم نشده است؛ بنابراین کد شما به صورت محلی با JSCPP در مرورگر اجرا می‌شود (امکانات پایه‌ی C++). برای داوری نهایی سمت سرور، مدیر باید نشانی Judge0 را در پنل مدیریت ثبت کند.</p>
+          ${ex.remote ? "" : `<details open><summary>ارزیابی محلی در مرورگر</summary>
+            <p>کامپایلر آنلاین Judge0 در پنل مدیریت تنظیم نشده است؛ به همین دلیل «اجرای کد» و «ارسال و داوری» به‌صورت محلی با JSCPP در مرورگر و روی نمونه‌ی تمرین انجام می‌شود (امکانات پایه‌ی C++). اگر مدیر Judge0 را فعال کند، داوری همه‌ی آزمون‌های پنهان روی سرور انجام خواهد شد.</p>
           </details>`}
           <details><summary>میان‌برهای ویرایشگر</summary>
             <p><b>Ctrl + Space</b>: نمایش پیشنهادهای کد · <b>Ctrl + Enter</b>: اجرای کد · <b>Ctrl + S</b>: ذخیره پیش‌نویس · <b>Tab / Shift + Tab</b>: تودرتویی هوشمند.</p>
@@ -573,7 +602,7 @@ int main() {
             <div class="card">
               <div class="studio-io-head"><b>خروجی</b><span id="studio-verdict" role="status"></span></div>
               <pre class="studio-out code-hl" id="studio-output" dir="ltr"></pre>
-              <p class="studio-hint">${ex.remote ? "اجرا و داوری کامل روی سرور کامپایلر انجام می‌شود." : "اجرای آزمایشی روی مرورگر انجام می‌شود."}</p>
+              <p class="studio-hint">${ex.remote ? "اجرا و داوری کامل روی سرور کامپایلر انجام می‌شود." : "اجرا و ارزیابی محلی روی نمونه در مرورگر انجام می‌شود."}</p>
             </div>
           </div>
         </section>
@@ -653,10 +682,6 @@ int main() {
       if (busy) return;
       const code = editor.getValue();
       if (!code.trim()) { showBanner("warn", "ابتدا کد C++ را بنویسید."); return; }
-      if (!ex.remote && mode === "submit") {
-        showBanner("warn", "کامپایلر آنلاین (Judge0) در پنل مدیریت تنظیم نشده است؛ برای تست محلی روی نمونه، دکمه‌ی «اجرای کد» را بزنید.");
-        return;
-      }
 
       busy = true;
       runBtn.disabled = true;
@@ -697,18 +722,39 @@ int main() {
             showBanner("err", res.error || "پاسخ در همه آزمون‌ها درست نبود.");
           }
         } else {
-          const result = await window.CodinoCode.runCpp(code, stdinEl.value);
-          if (result.ok) {
+          const locallySubmitted = mode === "submit";
+          const localInput = locallySubmitted ? sampleInput : stdinEl.value;
+          const result = await window.CodinoCode.runCpp(code, localInput);
+          if (!result.ok) {
+            outEl.textContent = [result.error, result.diagnostic].filter(Boolean).join("\n\n") || result.stderr || "اجرای محلی ناموفق بود.";
+            verdictMini.textContent = result.compile_error ? "خطای کامپایل" : "خطا";
+            showBanner("err", result.error || result.stderr || "اجرای محلی ناموفق بود.");
+          } else if (locallySubmitted) {
+            const actual = String(result.stdout || "").replace(/\r\n/g, "\n").trim();
+            const sampleOut = ex.sample?.outputs || [];
+            const matched = Boolean(sampleOutput) && sameOutput(actual, sampleOut);
+            outEl.innerHTML = `<div class="cpp-local-result">
+              <div class="sync-verdict ${matched ? "ok" : "err"}"><span>${matched ? "خروجی با نمونه‌ی تمرین یکسان است." : "خروجی با نمونه‌ی تمرین یکسان نیست."}</span></div>
+              <div class="sync-sample-pair">
+                <div><span>خروجی کد شما</span><pre>${window.CodinoCode.highlightData(actual || "(خروجی خالی)")}</pre></div>
+                <div><span>خروجی نمونه</span><pre>${window.CodinoCode.highlightData(sampleOutput || "(خالی)")}</pre></div>
+              </div>
+            </div>`;
+            if (matched) {
+              verdictMini.textContent = "✓ پذیرفته شد (محلی)";
+              showBanner("ok", "آفرین! خروجی کد روی نمونه‌ی تمرین درست است. این نتیجه به‌صورت محلی در مرورگر و روی نمونه ثبت شد؛ برای داوری همه‌ی آزمون‌های پنهان، کامپایلر آنلاین Judge0 لازم است.");
+              toast("پاسخ درست!", "خروجی با نمونه‌ی تمرین مطابقت دارد.", "success", 4200);
+            } else {
+              verdictMini.textContent = "✗ ناموفق";
+              showBanner("err", "خروجی کد با نمونه‌ی تمرین مطابقت ندارد؛ ورودی و قالب چاپ را بررسی کن و دوباره تلاش کن.");
+            }
+          } else {
             const actual = String(result.stdout || "").replace(/\r\n/g, "\n").trim();
             outEl.innerHTML = result.stdout ? window.CodinoCode.highlightData(result.stdout) : esc("(برنامه چیزی چاپ نکرد)");
             const sameInput = stdinEl.value.trim() === sampleInput.trim();
             const matched = sameInput && sampleOutput && sameOutput(actual,ex.sample.outputs);
             verdictMini.textContent = matched ? "✓ منطبق با نمونه" : "اجرا شد";
             showBanner(matched ? "ok" : "info", matched ? "خروجی محلی با نمونه مطابقت دارد." : "کد به صورت محلی اجرا شد.");
-          } else {
-            outEl.textContent = [result.error, result.diagnostic].filter(Boolean).join("\n\n");
-            verdictMini.textContent = "خطا";
-            showBanner("err", result.error || "اجرای محلی ناموفق بود.");
           }
         }
       } catch (err) {

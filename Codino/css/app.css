@@ -2201,7 +2201,7 @@ body.workspace-mode .guide-panel { display: none !important; }
   border-inline-start: 1px solid color-mix(in srgb, var(--brand) 18%, var(--border));
   border-top: 1px solid color-mix(in srgb, var(--brand) 18%, var(--border));
 }
-.kodi-tip-bubble b { color: var(--brand); font-weight: 800; margin-inline-end: 5px; }
+.kodi-tip-bubble b { display: block; color: var(--brand); font-weight: 800; margin: 0 0 1px; line-height: 1.6; }
 .kodi-tip-bubble span { color: var(--text-2); }
 
 .kodi-tip--side { margin: 16px 0 0; padding-top: 14px; border-top: 1px solid var(--border); align-items: flex-start; }

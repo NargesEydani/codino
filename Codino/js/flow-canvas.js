@@ -74,6 +74,248 @@
     return `<svg viewBox="0 0 46 24" class="flow-shape-preview" aria-hidden="true">${body}</svg>`;
   }
 
+  // =========================================================================
+  // Bidi-safe display + frontend-only expression normalization
+  // (Backend/AI stay untouched; all fixes happen before sending/displaying.)
+  // =========================================================================
+  const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+  const PERSIAN_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+  const CODE_CHARS_RE = /^[A-Za-z0-9_@#$%^&*+\-=/\\<>!()[\]{}|~`'".,:;]+$/;
+  // Python keywords (the interpreter behind the server parses expressions with ast);
+  // and/or/not are rewritten by canonicalExprText and True/False are rejected separately.
+  const RESERVED_WORDS = new Set([
+    "False", "None", "True", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
+    "global", "if", "import", "in", "is", "lambda", "nonlocal", "pass", "raise",
+    "return", "try", "while", "with", "yield",
+  ]);
+  function assertValidName(name, role = "متغیر") {
+    if (name === "True" || name === "False" || name === "None") {
+      throw new Error(`${role} «${name}» در فلوچارت مجاز نیست؛ به‌جای آن از عدد (مثلاً 1 یا 0) استفاده کنید.`);
+    }
+    if (RESERVED_WORDS.has(name)) {
+      throw new Error(`${role} «${name}» واژهٔ رزروشدهٔ پایتون است؛ نام دیگری انتخاب کنید (مثلاً x یا num).`);
+    }
+  }
+
+  function stripBidiControls(value) {
+    return String(value ?? "").replace(BIDI_CONTROL_RE, "");
+  }
+
+  function toAsciiDigits(value) {
+    return String(value ?? "")
+      .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 1776))
+      .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 1632))
+      .replace(/[０-９]/g, (c) => String(c.charCodeAt(0) - 65296));
+  }
+
+  function flowTextDir(value) {
+    const s = stripBidiControls(value);
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) return "ltr";
+      if ((code >= 0x590 && code <= 0x8ff) || (code >= 0xfb1d && code <= 0xfeff)) return "rtl";
+    }
+    return "rtl";
+  }
+
+  function mapOutsideQuotes(text, fn) {
+    const s = String(text ?? "");
+    let out = "";
+    let buf = "";
+    let quote = "";
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < s.length) { out += s[i + 1]; i += 1; }
+        else if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        out += fn(buf) + ch;
+        buf = "";
+        quote = ch;
+      } else {
+        buf += ch;
+      }
+    }
+    return out + fn(buf);
+  }
+
+  function normalizeFlowText(text) {
+    const raw = stripBidiControls(text).replace(/\u00a0/g, " ");
+    const mapped = mapOutsideQuotes(raw, (seg) => toAsciiDigits(seg)
+      .replace(/[≥⩾≧]/g, ">=")
+      .replace(/[≤⩽≦]/g, "<=")
+      .replace(/[≠]/g, "!=")
+      .replace(/<>/g, "!=")
+      .replace(/=>/g, ">=")
+      .replace(/=</g, "<=")
+      .replace(/=\s+=/g, "==")
+      .replace(/!\s+=/g, "!=")
+      .replace(/[×✕✖·]/g, "*")
+      .replace(/[÷∕]/g, "/")
+      .replace(/[−–—]/g, "-")
+      .replace(/＋/g, "+")
+      .replace(/（/g, "(")
+      .replace(/）/g, ")")
+      .replace(/[“”„‟]/g, '"')
+      .replace(/[‘’‚‛]/g, "'")
+      .replace(/？/g, "?")
+      .replace(/＝/g, "=")
+      .replace(/！/g, "!")
+      .replace(/＜/g, "<")
+      .replace(/＞/g, ">")
+      .replace(/([<>!=])\s+(=)/g, "$1$2")
+    );
+    // Collapse spacing only outside string literals so printed text stays intact.
+    return mapOutsideQuotes(mapped, (seg) => seg.replace(/\s+/g, " ")).trim();
+  }
+
+  function canonicalExprText(text) {
+    const mapped = mapOutsideQuotes(String(text ?? ""), (seg) => seg
+      .replace(/&&/g, " and ")
+      .replace(/\|\|/g, " or ")
+      .replace(/!(?!=)/g, " not ")
+      .replace(/(^|[^=!<>])=(?!=)/g, "$1==")
+      .replace(/(^|\s)و(\s|$)/g, "$1and$2")
+      .replace(/(^|\s)یا(\s|$)/g, "$1or$2")
+      .replace(/\s+/g, " ")
+    );
+    return mapped.replace(/[;؛]+$/u, "").trim();
+  }
+
+  function canonicalDecisionText(text) {
+    let s = normalizeFlowText(text);
+    s = s.replace(/^(?:آیا|اگر)\s+/u, "").replace(/[\s?؟.!،,;:]+$/u, "").trim();
+    return canonicalExprText(s);
+  }
+
+  function canonicalProcessText(text) {
+    const s = normalizeFlowText(text).replace(/[;؛]+$/u, "").trim();
+    const compound = /^([a-zA-Z][a-zA-Z0-9_]{0,23})\s*(\/\/|\+|-|\*|\/|%)\s*=\s*(.+)$/.exec(s);
+    if (compound) {
+      const [, name, op, rhs] = compound;
+      return `${name} = ${name} ${op} ${canonicalExprText(rhs)}`;
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9_]{0,23}\s*(?:==|!=|<=|>=|<|>)/.test(s)) return s;
+    const assign = /^([a-zA-Z][a-zA-Z0-9_]{0,23})\s*=(?!=)\s*(.+)$/.exec(s);
+    if (assign) return `${assign[1]} = ${canonicalExprText(assign[2])}`;
+    return s;
+  }
+
+  function canonicalIoText(text) {
+    const s = normalizeFlowText(text).replace(/[;؛]+$/u, "").trim();
+    let m = /^input\s+([a-zA-Z][a-zA-Z0-9_]{0,23})$/i.exec(s)
+      || /^input\s*\(\s*([a-zA-Z][a-zA-Z0-9_]{0,23})\s*\)$/i.exec(s);
+    if (m) return `input ${m[1]}`;
+    m = /^print\s*\(([\s\S]+)\)$/i.exec(s);
+    if (m) return `print (${canonicalExprText(m[1])})`;
+    m = /^print\s+([\s\S]+)$/i.exec(s);
+    if (m) return `print ${canonicalExprText(m[1])}`;
+    return s;
+  }
+
+  function canonicalNodeText(node) {
+    const type = node?.type;
+    if (type === "io") return canonicalIoText(node.text);
+    if (type === "process") return canonicalProcessText(node.text);
+    if (type === "decision") return canonicalDecisionText(node.text);
+    return String(node?.text ?? "");
+  }
+
+  function prepareFlowchartGraph(graph, maxNodes = 120, maxEdges = 240) {
+    const clean = sanitizeGraph(graph, maxNodes, maxEdges);
+    return {
+      nodes: clean.nodes.map((n) => {
+        const text = canonicalNodeText(n);
+        if (text.length > 220) {
+          throw new Error(`متن بلوک ${NODE_SPECS[n.type].label} «${clipFlowText(n.text, 30)}» طولانی است؛ آن را کوتاه‌تر بنویسید (حداکثر ۲۲۰ نویسه).`);
+        }
+        return { ...n, text };
+      }),
+      edges: clean.edges.map((e) => ({
+        ...e,
+        label: stripBidiControls(e.label).replace(/\s+/g, " ").trim(),
+      })),
+    };
+  }
+
+  // Escapes text and isolates code/Latin runs with <bdi dir="ltr"> so mixed Persian/English
+  // sentences never reorder words or detach punctuation.
+  const ISOLATE_RUN_RE = /[A-Za-z0-9]|==|!=|<=|>=|<>|[=<>!*\/%]/;
+  const ASCII_CODE_TOKEN_RE = /[A-Za-z0-9_@#$%^&*+\-=/\\<>!()[\]{}|~`'"]/;
+  const ASCII_CODE_RUN_RE = /[A-Za-z0-9_@#$%^&*+\-=/\\<>!()[\]{}|~`'"]+/g;
+
+  function bidiHtml(value) {
+    const clean = stripBidiControls(value).replace(/\r\n?/g, "\n");
+    return clean.split("\n").map((line) => {
+      if (!line) return "";
+      const tokens = line.match(/\s+|[^\s]+/g) || [];
+      let out = "";
+      let run = "";
+      const flush = () => {
+        if (!run) return;
+        const m = /^(.*?)(\s*)$/.exec(run);
+        const core = m[1];
+        const tail = m[2];
+        if (core) out += ISOLATE_RUN_RE.test(core) ? `<bdi dir="ltr">${esc(core)}</bdi>` : esc(core);
+        out += esc(tail);
+        run = "";
+      };
+      const isolateMixed = (tok) => {
+        if (!ASCII_CODE_TOKEN_RE.test(tok)) return esc(tok);
+        let res = "";
+        let last = 0;
+        tok.replace(ASCII_CODE_RUN_RE, (match, offset) => {
+          res += esc(tok.slice(last, offset)) + `<bdi dir="ltr">${esc(match)}</bdi>`;
+          last = offset + match.length;
+          return match;
+        });
+        return res + esc(tok.slice(last));
+      };
+      tokens.forEach((tok) => {
+        if (/^\s+$/.test(tok)) {
+          if (run) run += " "; else out += " ";
+          return;
+        }
+        if (PERSIAN_CHAR_RE.test(tok)) {
+          flush();
+          out += isolateMixed(tok);
+          return;
+        }
+        const hasAlnum = /[A-Za-z0-9]/.test(tok);
+        if (hasAlnum) {
+          let core = tok;
+          let prefix = "";
+          let suffix = "";
+          const pm = /^[«»“”"'„‟]+/.exec(core);
+          if (pm) { prefix = pm[0]; core = core.slice(prefix.length); }
+          const tm = /^(.*?)([«»“”"'„‟.,:;؟،؛!?]+)$/.exec(core);
+          if (tm && tm[1] && !/^\d+(?:\.\d+)?$/.test(tm[1])) { core = tm[1]; suffix = tm[2]; }
+          // Keep quotes/guillemets and sentence punctuation outside the isolated LTR run,
+          // so Persian wrapping like «x >= 10» stays visually on the correct side.
+          if (prefix) { flush(); out += esc(prefix); }
+          run += core;
+          if (suffix) { flush(); out += esc(suffix); }
+          return;
+        }
+        if (CODE_CHARS_RE.test(tok)) {
+          run += tok;
+          return;
+        }
+        flush();
+        out += esc(tok);
+      });
+      flush();
+      return out;
+    }).join("<br>");
+  }
+
+  function clipFlowText(value, max = 34) {
+    const s = String(value ?? "").replace(/\s+/g, " ").trim();
+    return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  }
+
   function portPoint(node, dir) {
     const spec = NODE_SPECS[node.type];
     const p = PORTS[dir];
@@ -253,15 +495,17 @@
         if (!from || !to) return "";
         const g = edgePath(from, to);
         const isSel = sel?.kind === "edge" && sel.id === e.id;
-        const lbl = esc(e.label);
-        const boxW = clamp(lbl.length * 8 + 20, 34, 150);
+        const cleanLabel = stripBidiControls(e.label).replace(/\s+/g, " ").trim();
+        const lbl = esc(cleanLabel);
+        const labelDir = flowTextDir(cleanLabel);
+        const boxW = clamp(cleanLabel.length * 8 + 22, 34, 160);
         return `
           <g class="flow-edge ${isSel ? "selected" : ""}" data-edge="${esc(e.id)}">
             <path class="flow-edge-hit" d="${g.d}"/>
             <path class="flow-edge-line" d="${g.d}" marker-end="url(#flow-arrow)"/>
             ${lbl ? `<g class="flow-edge-tag">
               <rect x="${g.mx - boxW / 2}" y="${g.my - 11}" width="${boxW}" height="22" rx="11"/>
-              <text x="${g.mx}" y="${g.my + 4}">${lbl}</text>
+              <text x="${g.mx}" y="${g.my + 4}" dir="${labelDir}" style="direction:${labelDir}">${lbl}</text>
             </g>` : ""}
           </g>`;
       }).join("");
@@ -270,16 +514,18 @@
         const spec = NODE_SPECS[n.type];
         const isSel = sel?.kind === "node" && sel.id === n.id;
         const isTraced = this.tracedIds.has(n.id);
-        const textHtml = esc(n.text).replace(/\n/g, "<br>");
+        const cleanText = stripBidiControls(n.text).replace(/\r\n?/g, "\n");
+        const textDir = flowTextDir(cleanText);
+        const textHtml = bidiHtml(cleanText);
         const isCodeLike = (n.type === "io" || n.type === "process" || n.type === "decision")
-          && /^[a-zA-Z0-9_\s=+\-*/%<>!().'"&|]+$/.test(n.text.trim());
-        const dirAttr = isCodeLike ? ' style="direction:ltr;font-family:var(--mono);font-size:12px"' : "";
+          && /^[a-zA-Z0-9_\s=+\-*/%<>!().'"&|,;:]+$/.test(cleanText.trim());
+        const labelStyle = `direction:${textDir}${isCodeLike ? ";font-family:var(--mono);font-size:12px" : ""}`;
         return `
           <g class="flow-node type-${n.type} ${isSel ? "selected" : ""} ${isTraced ? "traced" : ""}"
              data-node="${esc(n.id)}" transform="translate(${n.x} ${n.y})">
             ${shapeSvg(n.type, spec.w, spec.h)}
             <foreignObject x="${spec.padX}" y="${spec.padY}" width="${spec.w - spec.padX * 2}" height="${spec.h - spec.padY * 2}">
-              <div xmlns="http://www.w3.org/1999/xhtml" class="flow-node-label"${dirAttr}>${textHtml || `<span class="flow-placeholder">${esc(spec.label)}</span>`}</div>
+              <div xmlns="http://www.w3.org/1999/xhtml" class="flow-node-label" dir="${textDir}" style="${labelStyle}">${textHtml ? `<span class="flow-node-text">${textHtml}</span>` : `<span class="flow-placeholder">${esc(spec.label)}</span>`}</div>
             </foreignObject>
             <g class="flow-ports">
               ${Object.keys(PORTS).map((k) => `
@@ -948,14 +1194,20 @@
         while (j < n && /[a-zA-Z0-9_]/.test(s[j])) j += 1;
         const word = s.slice(i, j);
         if (word === "and" || word === "or" || word === "not") tokens.push({ type: "kw", value: word });
-        else if (word === "True") tokens.push({ type: "bool", value: true });
-        else if (word === "False") tokens.push({ type: "bool", value: false });
-        else if (SCALAR_NAME_RE.test(word)) tokens.push({ type: "id", value: word });
+        else if (word === "True" || word === "False" || word === "None") {
+          throw new Error(`عبارت را بررسی کنید: «${word}» در فلوچارت پشتیبانی نمی‌شود؛ به‌جای آن از عدد (مثلاً 1 یا 0) استفاده کنید.`);
+        } else if (RESERVED_WORDS.has(word)) {
+          throw new Error(`عبارت را بررسی کنید: «${word}» واژهٔ رزروشدهٔ پایتون است و در عبارت مجاز نیست.`);
+        } else if (SCALAR_NAME_RE.test(word)) tokens.push({ type: "id", value: word });
         else throw new Error(`شناسه «${word}» مجاز نیست.`);
         i = j;
         continue;
       }
-      throw new Error("عبارت را بررسی کنید. برای برابری از == استفاده کنید.");
+      const shown = /[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/.test(ch)
+        ? `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`
+        : ch;
+      if (ch === "=") throw new Error("عبارت را بررسی کنید: برای مقایسه از == استفاده کنید (نه =).");
+      throw new Error(`عبارت را بررسی کنید: نویسهٔ «${shown}» در اینجا مجاز نیست.`);
     }
     return tokens;
   }
@@ -968,7 +1220,7 @@
   }
 
   function compileScalarExpr(text) {
-    const tokens = tokenizeExpr(text);
+    const tokens = tokenizeExpr(canonicalExprText(normalizeFlowText(text)));
     if (!tokens.length) throw new Error("عبارت خالی است.");
     let pos = 0;
     const peek = () => tokens[pos] || null;
@@ -1103,17 +1355,20 @@
   }
 
   function compileScalarNode(node) {
-    const s = String(node.text || "").trim().replace(/[۰-۹٠-٩]/g,c=>String(c.charCodeAt(0)&15));
+    const s = canonicalNodeText(node);
     if (node.type === "io") {
       const rm = /^input\s+([a-zA-Z][a-zA-Z0-9_]{0,23})$/.exec(s);
-      if (rm) return { action: "read", name: rm[1], fn: null };
-      if (s.startsWith("print ")) return { action: "write", name: null, fn: compileScalarExpr(s.slice(6)) };
+      if (rm) { assertValidName(rm[1], "نام متغیر"); return { action: "read", name: rm[1], fn: null }; }
+      if (/^print\s+/.test(s)) return { action: "write", name: null, fn: compileScalarExpr(s.replace(/^print\s+/, "")) };
       throw new Error("ورودی یا چاپ را مثل input x یا print x بنویسید.");
     }
     if (node.type === "process") {
-      const sm = /^([a-zA-Z][a-zA-Z0-9_]{0,23})\s*=\s*(.+)$/.exec(s);
-      if (sm) return { action: "set", name: sm[1], fn: compileScalarExpr(sm[2]) };
-      throw new Error("نمونهٔ پردازش: x = x + 1");
+      if (/^[a-zA-Z][a-zA-Z0-9_]{0,23}\s*(?:==|!=|<=|>=|<|>)/.test(s)) {
+        throw new Error("در بلوک پردازش برای انتساب از = استفاده کنید (نه ==).");
+      }
+      const sm = /^([a-zA-Z][a-zA-Z0-9_]{0,23})\s*=(?!=)\s*(.+)$/.exec(s);
+      if (sm) { assertValidName(sm[1], "نام متغیر"); return { action: "set", name: sm[1], fn: compileScalarExpr(sm[2]) }; }
+      throw new Error("نمونهٔ پردازش: x = x + 1 (یا x += 1)");
     }
     if (node.type === "decision") {
       return { action: "if", name: null, fn: compileScalarExpr(s) };
@@ -1121,17 +1376,17 @@
     return { action: node.type, name: null, fn: null };
   }
 
-  function runScalarFlowchart(graph, inputs = []) {
-    const clean = sanitizeGraph(graph, 120, 240);
-    const nodes = new Map(clean.nodes.map((n) => [n.id, n]));
-    const starts = clean.nodes.filter((n) => n.type === "start");
-    const hasEnd = clean.nodes.some((n) => n.type === "end");
+  function compileFlowchartProgram(graph) {
+    const prepared = prepareFlowchartGraph(graph, 120, 240);
+    const nodes = new Map(prepared.nodes.map((n) => [n.id, n]));
+    const starts = prepared.nodes.filter((n) => n.type === "start");
+    const hasEnd = prepared.nodes.some((n) => n.type === "end");
     if (starts.length !== 1 || !hasEnd) {
       throw new Error("یک شروع، حداقل یک پایان و شناسه‌های یکتا لازم است.");
     }
     const first = starts[0].id;
-    const links = new Map(clean.nodes.map((n) => [n.id, new Map()]));
-    for (const e of clean.edges) {
+    const links = new Map(prepared.nodes.map((n) => [n.id, new Map()]));
+    for (const e of prepared.edges) {
       if (!nodes.has(e.from) || !nodes.has(e.to) || e.to === first) {
         throw new Error("اتصال نامعتبر یا فلش ورودی به شروع.");
       }
@@ -1151,26 +1406,47 @@
       seen.add(k);
       const n = nodes.get(k);
       const outKeys = [...links.get(k).keys()].sort().join("|");
-      const expected = n.type === "decision" ? ["بله", "خیر"].sort().join("|") : n.type === "end" ? "" : "";
+      const expected = n.type === "decision" ? ["بله", "خیر"].sort().join("|") : "";
       const okLinks = n.type === "end"
         ? links.get(k).size === 0
         : n.type === "decision"
-        ? outKeys === expected
-        : links.get(k).size === 1 && links.get(k).has("");
+          ? outKeys === expected
+          : links.get(k).size === 1 && links.get(k).has("");
+      const label = clipFlowText(n.text || NODE_SPECS[n.type].label, 36);
       if (!okLinks) {
-        throw new Error(`فلش‌های «${n.text || NODE_SPECS[n.type].label}» را بررسی کنید. شرط دو شاخهٔ بله و خیر، پایان بدون خروج و بقیه یک خروج دارند.`);
+        throw new Error(`فلش‌های بلوک ${NODE_SPECS[n.type].label} «${label}» را بررسی کنید. شرط دقیقاً دو شاخهٔ «بله» و «خیر»، پایان بدون خروج و بقیه یک خروج دارند.`);
       }
-      code.set(k, compileScalarNode(n));
+      try {
+        code.set(k, compileScalarNode(n));
+      } catch (err) {
+        throw new Error(`در بلوک ${NODE_SPECS[n.type].label} «${label}»: ${err.message}`);
+      }
       for (const nxt of links.get(k).values()) todo.push(nxt);
     }
     if (seen.size !== nodes.size) {
       throw new Error("یک یا چند بلوک از شروع قابل دسترسی نیستند.");
     }
 
-    const canExit=new Set(clean.nodes.filter(n=>n.type==="end").map(n=>n.id));
-    for(let i=0;i<nodes.size;i++)for(const [key,m] of links)
-      if([...m.values()].some(k=>canExit.has(k)))canExit.add(key);
-    if(canExit.size!==nodes.size)throw new Error("مسیری بدون امکان رسیدن به پایان وجود دارد.");
+    const canExit = new Set(prepared.nodes.filter((n) => n.type === "end").map((n) => n.id));
+    for (let i = 0; i < nodes.size; i += 1) {
+      for (const [key, m] of links) {
+        if ([...m.values()].some((k) => canExit.has(k))) canExit.add(key);
+      }
+    }
+    if (canExit.size !== nodes.size) throw new Error("مسیری بدون امکان رسیدن به پایان وجود دارد.");
+    return { prepared, nodes, links, code, first };
+  }
+
+  function validateFlowchartGraph(graph) {
+    const { prepared } = compileFlowchartProgram(graph);
+    return {
+      nodes: prepared.nodes.map((n) => ({ ...n })),
+      edges: prepared.edges.map((e) => ({ ...e })),
+    };
+  }
+
+  function runScalarFlowchart(graph, inputs = []) {
+    const { nodes, links, code, first } = compileFlowchartProgram(graph);
     let cur = first;
     const env = {};
     const outputs = [];
@@ -1179,33 +1455,56 @@
 
     for (let step = 0; step < 1500; step += 1) {
       const { action, name, fn } = code.get(cur);
+      const node = nodes.get(cur);
+      const label = clipFlowText(node?.text || NODE_SPECS[node?.type]?.label || cur, 36);
       let branch = "";
       let note = "";
-      if (action === "read") {
-        if (inpIdx >= inputs.length) throw new Error(`ورودی شماره ${inpIdx + 1} برای ${name} لازم است.`);
-        env[name] = checkScalar(inputs[inpIdx]);
-        inpIdx += 1;
-        note = `${name} ← ${env[name]}`;
-      } else if (action === "set") {
-        env[name] = checkScalar(fn(env));
-        note = `${name} = ${env[name]}`;
-      } else if (action === "write") {
-        if (outputs.length >= 32) throw new Error("حداکثر ۳۲ مقدار قابل چاپ است.");
-        const v = checkScalar(fn(env));
-        outputs.push(v);
-        note = String(v);
-      } else if (action === "if") {
-        branch = fn(env) ? "بله" : "خیر";
-        note = branch;
+      try {
+        if (action === "read") {
+          if (inpIdx >= inputs.length) throw new Error(`ورودی شماره ${inpIdx + 1} برای «${name}» لازم است.`);
+          env[name] = checkScalar(inputs[inpIdx]);
+          inpIdx += 1;
+          note = `${name} ← ${env[name]}`;
+        } else if (action === "set") {
+          env[name] = checkScalar(fn(env));
+          note = `${name} = ${env[name]}`;
+        } else if (action === "write") {
+          if (outputs.length >= 32) throw new Error("حداکثر ۳۲ مقدار قابل چاپ است.");
+          const v = checkScalar(fn(env));
+          outputs.push(v);
+          note = String(v);
+        } else if (action === "if") {
+          branch = fn(env) ? "بله" : "خیر";
+          note = branch;
+        }
+        if (action === "end" && inpIdx !== inputs.length) {
+          throw new Error(`فقط ${inpIdx} ورودی خوانده شد. مقدار اضافه را حذف کنید.`);
+        }
+      } catch (err) {
+        const msg = String(err?.message || err);
+        throw new Error(`در بلوک ${NODE_SPECS[node?.type]?.label || "فلوچارت"} «${label}»: ${msg}`);
       }
       steps.push([cur, note]);
-      if (action === "end") {
-        if (inpIdx !== inputs.length) throw new Error(`فقط ${inpIdx} ورودی خوانده شد. مقدار اضافه را حذف کنید.`);
-        return { outputs, steps };
+      if (action === "end") return { outputs, steps };
+      const next = links.get(cur)?.get(branch);
+      if (!next) {
+        throw new Error(`خروجی مناسب برای بلوک «${label}» پیدا نشد. برچسب فلش‌ها را بررسی کنید.`);
       }
-      cur = links.get(cur).get(branch);
+      cur = next;
     }
     throw new Error("اجرا به ۱۵۰۰ گام رسید. شرط پایان حلقه را بررسی کنید.");
+  }
+
+  function friendlyFlowError(message, graph) {
+    const raw = String(message ?? "").trim();
+    if (!raw) return "خطای نامشخصی در اجرای فلوچارت رخ داد.";
+    if (/برای برابری از ==|عبارت را بررسی کنید/.test(raw)) {
+      if (graph) {
+        try { validateFlowchartGraph(graph); } catch (err) { return err.message; }
+      }
+      return "یکی از شرط‌ها یا دستورها نامعتبر است. عملگرهای مجاز: == != >= <= > < + - * / // % و برای انتساب از = استفاده کنید.";
+    }
+    return raw;
   }
 
   function scalarOutputsMatch(actual, expected) {
@@ -1248,5 +1547,13 @@
     evaluateFlowchart,
     runScalarFlowchart,
     testScalarFlowchart,
+    normalizeFlowText,
+    canonicalNodeText,
+    stripBidiControls,
+    prepareFlowchartGraph,
+    validateFlowchartGraph,
+    friendlyFlowError,
+    bidiHtml,
+    flowTextDir,
   };
 })();

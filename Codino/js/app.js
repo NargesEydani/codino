@@ -9,7 +9,7 @@
     store, adminOverrides,
   } = window.CodinoCommon;
   const { highlightCode, highlightData, attachDataHighlighter, mountEditor, runCode, runCpp, judgeLocal } = window.CodinoCode;
-  const { NODE_SPECS, shapePreviewSvg, FlowchartCanvas, evaluateFlowchart, runScalarFlowchart, testScalarFlowchart } = window.CodinoFlow;
+  const { NODE_SPECS, shapePreviewSvg, FlowchartCanvas, evaluateFlowchart, runScalarFlowchart, testScalarFlowchart, friendlyFlowError, bidiHtml, flowTextDir, stripBidiControls } = window.CodinoFlow;
 
   const view = $("#view");
   const snapshot = window.__CODINO_SNAPSHOT__ || {};
@@ -1169,9 +1169,13 @@
                 <span class="badge">${fa(examples.length)} مثال</span>
               </div>
               ${kodiTip({ title: "قبل از دیدن جواب", text: "خروجی هر مثال را اول خودت حدس بزن، بعد تب Python و C++ را با هم مقایسه کن." })}
-              <div class="stack">${examples.map((ex, i) => `
+              <div class="stack">${examples.map((ex, i) => {
+                const runnable = ex.input !== undefined || ex.expected !== undefined;
+                const sampleInput = ex.input !== undefined ? ex.input : "";
+                const sampleExpected = ex.expected !== undefined ? ex.expected : (ex.output || "");
+                return `
                 <div class="card example-card" data-example="${i}">
-                  <div class="example-head"><h3>${ico("code")} ${esc(ex.title)}</h3><p>${esc(ex.body || "")}</p></div>
+                  <div class="example-head"><h3>${ico("code")} ${esc(ex.title)}${runnable ? `<button class="btn btn-sm btn-outline ex-run-btn" type="button" data-run-ex="${i}" title="اجرای همین کد با ورودی نمونه در مرورگر">${ico("play")} اجرای مثال</button>` : ""}</h3><p>${esc(ex.body || "")}</p></div>
                   <div class="code-tabs">
                     <button class="code-tab active" type="button" data-ex="${i}" data-lang="cpp">C++</button>
                     <button class="code-tab" type="button" data-ex="${i}" data-lang="py">Python</button>
@@ -1181,8 +1185,13 @@
                     <pre class="example-code code-hl code-hl--dark" data-code="${i}" data-lang="cpp">${highlightCode(ex.cpp || "", "cpp")}</pre>
                     <pre class="example-code code-hl code-hl--dark" data-code="${i}" data-lang="py" hidden>${highlightCode(ex.py || "", "py")}</pre>
                   </div>
-                  ${ex.output ? `<div class="example-out"><b>خروجی نمونه</b><pre class="code-hl">${highlightData(ex.output)}</pre></div>` : ""}
-                </div>`).join("")}</div>` : ""}
+                  ${runnable ? `<div class="example-out example-out-dual">
+                    <div><b>ورودی نمونه</b><pre class="code-hl">${highlightData(sampleInput === "" ? "(بدون ورودی)" : sampleInput)}</pre></div>
+                    <div><b>خروجی نمونه</b><pre class="code-hl">${highlightData(sampleExpected)}</pre></div>
+                  </div>
+                  <div class="example-run" data-run-result="${i}" hidden></div>` : (ex.output ? `<div class="example-out"><b>خروجی نمونه</b><pre class="code-hl">${highlightData(ex.output)}</pre></div>` : "")}
+                </div>`;
+              }).join("")}</div>` : ""}
 
             <div id="exercises" class="exercise-block">
               <h2>${ico("target")} تمرین‌های فصل <span class="count">${fa(exercises.length)} تمرین · ${fa(exercises.reduce((s, p) => s + (p.points || 0), 0))} امتیاز</span></h2>
@@ -1255,6 +1264,8 @@
         card.querySelectorAll(".example-code").forEach((pre) => { pre.hidden = pre.dataset.lang !== lang; });
         const cp = card.querySelector("[data-copy-ex]");
         if (cp) cp.dataset.lang = lang;
+        const runBox = card.querySelector("[data-run-result]");
+        if (runBox) runBox.hidden = true;
       });
     });
     view.querySelectorAll("[data-copy-ex]").forEach((btn) => {
@@ -1262,6 +1273,46 @@
         const ex = exMap.get(Number(btn.dataset.copyEx));
         if (!ex) return;
         copyText(btn.dataset.lang === "py" ? (ex.py || "") : (ex.cpp || ""), "کد مثال کپی شد");
+      });
+    });
+    view.querySelectorAll("[data-run-ex]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.runEx);
+        const ex = exMap.get(idx);
+        const card = view.querySelector(`[data-example="${idx}"]`);
+        const host = card?.querySelector("[data-run-result]");
+        if (!ex || !host || btn.disabled) return;
+        const lang = card.querySelector(".code-tab.active")?.dataset.lang === "py" ? "py" : "cpp";
+        const code = lang === "py" ? (ex.py || "") : (ex.cpp || "");
+        const expected = String(ex.expected !== undefined ? ex.expected : (ex.output || "")).replace(/\r\n/g, "\n").trim();
+        const oldHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.textContent = "در حال اجرا…";
+        host.hidden = false;
+        host.innerHTML = `<div class="sync-verdict info"><span>در حال اجرای کد ${lang === "py" ? "Python" : "C++"} در مرورگر…</span></div>`;
+        try {
+          const r = await runCode(lang, code, ex.input ?? "");
+          if (r.compile_error || r.timed_out || !r.ok) {
+            const msg = r.stderr || (r.timed_out ? "زمان اجرای برنامه به پایان رسید." : "اجرای برنامه ناموفق بود.");
+            host.innerHTML = `<div class="sync-verdict err"><span>${esc(msg)}</span></div>`;
+            return;
+          }
+          const actual = String(r.stdout || "").replace(/\r\n/g, "\n").trim();
+          const ok = actual === expected;
+          host.innerHTML = `<div class="sync-verdict ${ok ? "ok" : "err"}">
+              <span>${ok ? "خروجی اجرا با خروجی نمونه یکسان است." : "خروجی اجرا با خروجی نمونه یکسان نیست."}</span>
+              <small style="margin-inline-start:auto">${lang === "py" ? "Python" : "C++"} · ${fa(r.time_ms || 0)}ms</small>
+            </div>
+            <div class="example-run-grid">
+              <div><b>خروجی اجرا</b><pre class="code-hl">${highlightData(actual || "(خروجی خالی)")}</pre></div>
+              <div><b>خروجی نمونه</b><pre class="code-hl">${highlightData(expected || "(خالی)")}</pre></div>
+            </div>`;
+        } catch (err) {
+          host.innerHTML = `<div class="sync-verdict err"><span>${esc(err.message || String(err))}</span></div>`;
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = oldHtml;
+        }
       });
     });
     view.querySelectorAll("[data-scroll]").forEach((a) => {
@@ -1339,7 +1390,7 @@
       return `<div class="inspect-case-chip ${cls}">
         <span class="tnum"><b>${fa(idx + 1)}</b></span>
         <div><small class="dim">ورودی:</small> <code dir="ltr">${esc(formatScalarList(c.inputs))}</code></div>
-        <div><small class="dim">انتظار:</small> <code dir="ltr">${esc(formatScalarList(c.outputs))}</code>${r && !r.ok ? `<div><small style="color:var(--danger)">خروجی: ${esc(r.error || formatScalarList(r.actual) || "(خالی)")}</small></div>` : ""}</div>
+        <div><small class="dim">انتظار:</small> <code dir="ltr">${esc(formatScalarList(c.outputs))}</code>${r && !r.ok ? `<div><small style="color:var(--danger)">خروجی: ${bidiHtml(r.error || formatScalarList(r.actual) || "(خالی)")}</small></div>` : ""}</div>
         <span>${r ? (r.ok ? '<span class="badge badge-success">✓ قبول</span>' : '<span class="badge badge-danger">✗ خطا</span>') : (idx === 0 ? '<span class="badge badge-brand">نمونه</span>' : '<span class="tag">پنهان</span>')}</span>
       </div>`;
     }).join("");
@@ -1475,6 +1526,18 @@
       const verdictEl = $("#ins-verdict", view);
       const casesBox = $("#ins-cases", view);
 
+      const showInsOutHtml = (html) => {
+        outEl.classList.remove("flow-io-rtl", "flow-io-error");
+        outEl.setAttribute("dir", "ltr");
+        outEl.innerHTML = html;
+      };
+      const showInsOutMessage = (text, isError = false) => {
+        outEl.classList.add("flow-io-rtl");
+        outEl.classList.toggle("flow-io-error", Boolean(isError));
+        outEl.setAttribute("dir", "rtl");
+        outEl.innerHTML = bidiHtml(text);
+      };
+
       const canvas = new FlowchartCanvas($("#ins-canvas", view), {
         data: initGraph,
         strictServer: true,
@@ -1498,7 +1561,7 @@
           propsEl.innerHTML = `
             <div class="flow-prop-head"><span class="flow-type-badge type-${n.type}">${esc(NODE_SPECS[n.type].label)}</span></div>
             <label class="form-label" for="ifp-text">دستور بلوک</label>
-            <textarea id="ifp-text" class="input flow-textarea" dir="ltr" rows="3" maxlength="200">${esc(n.text)}</textarea>
+            <textarea id="ifp-text" class="input flow-textarea" dir="auto" rows="3" maxlength="200">${esc(n.text)}</textarea>
             <div class="flow-prop-actions">
               <button class="btn btn-sm btn-primary" type="button" data-iprop="connect">اتصال</button>
               <button class="btn btn-sm btn-ghost flow-danger" type="button" data-iprop="delete">حذف</button>
@@ -1557,20 +1620,26 @@
             return num;
           }) : [];
           const res = runScalarFlowchart(canvas.getData(), inps);
-          outEl.innerHTML = res.outputs.length ? highlightData(res.outputs.map(String).join("\n")) : esc("(خروجی چاپ نشد)");
+          if (res.outputs.length) showInsOutHtml(highlightData(res.outputs.map(String).join("\n")));
+          else showInsOutMessage("(خروجی چاپ نشد)");
           canvas.setTracedNodes(res.steps.map((s) => s[0]));
           traceBox.hidden = !res.steps.length;
-          traceList.innerHTML = res.steps.map(([nid, note], i) => `<li><span class="sync-trace-step-n">${fa(i + 1)}</span><span>${esc(canvas.data.nodes.find((u) => u.id === nid)?.text || nid)}</span><span class="sync-trace-note" style="margin-inline-start:auto">${esc(note)}</span></li>`).join("");
+          traceList.innerHTML = res.steps.map(([nid, note], i) => {
+            const label = canvas.data.nodes.find((u) => u.id === nid)?.text || nid;
+            const noteDir = flowTextDir(note);
+            return `<li><span class="sync-trace-step-n">${fa(i + 1)}</span><span class="sync-trace-label">${bidiHtml(label)}</span><span class="sync-trace-note" dir="${noteDir}" style="margin-inline-start:auto">${bidiHtml(note)}</span></li>`;
+          }).join("");
           runSt.textContent = "اجرا شد";
           verdictEl.hidden = false;
           verdictEl.className = "sync-verdict info";
-          verdictEl.textContent = `اجرای آزمایشی در ${fa(res.steps.length)} گام انجام شد.`;
+          verdictEl.innerHTML = `<span class="sync-verdict-text">${bidiHtml(`اجرای آزمایشی در ${fa(res.steps.length)} گام انجام شد.`)}</span>`;
         } catch (err) {
           runSt.textContent = "خطا";
-          outEl.textContent = err.message;
+          const msg = friendlyFlowError(err.message, canvas.getData());
+          showInsOutMessage(msg, true);
           verdictEl.hidden = false;
           verdictEl.className = "sync-verdict err";
-          verdictEl.textContent = err.message;
+          verdictEl.innerHTML = `<span class="sync-verdict-text">${bidiHtml(msg)}</span>`;
         }
       });
 
@@ -1579,9 +1648,9 @@
         casesBox.innerHTML = casesHtml(res.results);
         verdictEl.hidden = false;
         verdictEl.className = `sync-verdict ${res.allPassed ? "ok" : "err"}`;
-        verdictEl.textContent = res.allPassed
+        verdictEl.innerHTML = `<span class="sync-verdict-text">${bidiHtml(res.allPassed
           ? `✓ فلوچارت در همه‌ی ${fa(res.total)} آزمون قبول شد.`
-          : `${fa(res.passed)} از ${fa(res.total)} آزمون پاس شد؛ جزئیات در لیست آزمون‌های بالا مشخص است.`;
+          : `${fa(res.passed)} از ${fa(res.total)} آزمون پاس شد؛ جزئیات در لیست آزمون‌های بالا مشخص است.`)}</span>`;
       });
 
       disposeInner = () => canvas.destroy();
@@ -2074,18 +2143,32 @@
       switchCtab("output");
       consoleBody.innerHTML = '<div class="console-empty">در حال ارزیابی روی همه‌ی تست‌ها…</div>';
       try {
-        const {job}=await api("/api/learning/"+encodeURIComponent(prob.id)+"/submit",{method:"POST",body:{code:editor.getValue(),lang,revision:prob.version}});
-        let res;
-        for(let i=0;i<300;i++){
-          await sleep(850);
-          res=await api("/api/cpp-result/"+encodeURIComponent(job));
-          if(!res.pending)break;
+        let res = null;
+        let localJudge = false;
+        try {
+          const {job}=await api("/api/learning/"+encodeURIComponent(prob.id)+"/submit",{method:"POST",body:{code:editor.getValue(),lang,revision:prob.version}});
+          for(let i=0;i<300;i++){
+            await sleep(850);
+            res=await api("/api/cpp-result/"+encodeURIComponent(job));
+            if(!res.pending)break;
+          }
+          if(!res?.verdict)throw new Error(res?.error||"زمان انتظار پایان یافت.");
+        } catch (err) {
+          const judgeOffline = err && err.status === 409 && /Judge0|ثبت نمره/i.test(err.message || "");
+          const sampleTests = (prob.samples || []).map((s) => ({ input: s.input ?? "", output: s.output ?? "", sample: true }));
+          if (!judgeOffline || !sampleTests.length) throw err;
+          consoleBody.innerHTML = '<div class="console-empty">کامپایلر آنلاین غیرفعال است؛ کد در مرورگر روی نمونه‌ها ارزیابی می‌شود…</div>';
+          res = await judgeLocal(prob, lang, editor.getValue(), sampleTests);
+          localJudge = true;
+          const note = "ارزیابی محلی در مرورگر روی نمونه‌ها (کامپایلر آنلاین Judge0 فعال نیست)";
+          res.message = res.verdict === "accepted"
+            ? `همه‌ی ${fa(res.passed)} نمونه درست بود؛ ${note}.`
+            : `${res.message} ${note}.`;
         }
-        if(!res?.verdict)throw new Error(res?.error||"زمان انتظار پایان یافت.");
-        lastResult = { type: "submit", ...res };
+        lastResult = { type: "submit", ...res, localJudge };
         store.recordSubmission({ problem_id: prob.id, title: prob.title, language: lang, verdict: res.verdict, passed: res.passed, total: res.total, time_ms: res.time_ms });
         if (res.verdict === "accepted") {
-          statusDot.className = "dot ok"; statusTxt.textContent = "پذیرفته شد";
+          statusDot.className = "dot ok"; statusTxt.textContent = localJudge ? "پذیرفته شد (محلی)" : "پذیرفته شد";
           const first = store.markEduSolved(prob.id, prob.title);
           if (!solved) { solved = true; $("#solved-badge", view).innerHTML = `<span class="badge badge-success">${ico("check")} حل شده</span>`; if (ptab === "desc") renderDesc(); }
           verdictBar.hidden = false; verdictBar.className = "verdict-bar accepted";
@@ -2318,7 +2401,7 @@
           <label class="form-label" for="fp-type">نوع بلوک</label>
           <select id="fp-type" class="input">${Object.entries(NODE_SPECS).map(([k, v]) => `<option value="${k}" ${n.type === k ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
           <label class="form-label" for="fp-text">متن بلوک</label>
-          <textarea id="fp-text" class="input flow-textarea" maxlength="220" rows="4" placeholder="توضیح کوتاه این مرحله…">${esc(n.text)}</textarea>
+          <textarea id="fp-text" class="input flow-textarea" dir="auto" maxlength="220" rows="4" placeholder="توضیح کوتاه این مرحله…">${esc(n.text)}</textarea>
           <div class="flow-prop-actions">
             <button class="btn btn-sm btn-primary" type="button" data-prop="connect">${ico("connect")} اتصال</button>
             <button class="btn btn-sm btn-outline" type="button" data-prop="duplicate">${ico("copy")} کپی</button>
@@ -2340,7 +2423,7 @@
       const e = sel.edge;
       propsEl.innerHTML = `
         <div class="flow-prop-head"><span class="flow-type-badge">${ico("connect")} اتصال</span></div>
-        <div class="flow-edge-route"><span>${esc(sel.from?.text || NODE_SPECS[sel.from?.type]?.label || "بلوک")}</span><b>←</b><span>${esc(sel.to?.text || NODE_SPECS[sel.to?.type]?.label || "بلوک")}</span></div>
+        <div class="flow-edge-route"><span>${bidiHtml(sel.from?.text || NODE_SPECS[sel.from?.type]?.label || "بلوک")}</span><b>←</b><span>${bidiHtml(sel.to?.text || NODE_SPECS[sel.to?.type]?.label || "بلوک")}</span></div>
         <label class="form-label" for="fp-label">برچسب مسیر</label>
         <input id="fp-label" class="input" maxlength="30" value="${esc(e.label)}" placeholder="مثلاً بله / خیر">
         ${sel.from?.type === "decision" ? `<div class="flow-quick-labels"><button class="btn btn-sm btn-outline" type="button" data-lbl="بله">بله</button><button class="btn btn-sm btn-outline" type="button" data-lbl="خیر">خیر</button><button class="btn btn-sm btn-ghost" type="button" data-lbl="">خالی</button></div>` : ""}
@@ -2387,7 +2470,9 @@
       button.disabled=true;
       try{
         res=isStudent()?await api("/api/learning/"+encodeURIComponent(ex.id)+"/flow",{method:"POST",body:{
-          revision:ex.version,nodes:g.nodes.map(({id,type,text})=>({id,type,text})),edges:g.edges.map(({from,to,label})=>({from,to,label}))
+          revision:ex.version,
+          nodes:g.nodes.map(({id,type,text})=>({id,type,text:stripBidiControls(text)})),
+          edges:g.edges.map(({from,to,label})=>({from,to,label:stripBidiControls(label).replace(/\s+/g," ").trim()}))
         }}):evaluateFlowchart(g, ex.spec, ex.points || 20);
       }catch(e){toast("خطا",e.message,"error");return;}finally{button.disabled=false;}
       const rec = store.recordFlowAttempt(ex.id, ex.title, g, res);
@@ -2401,7 +2486,7 @@
           <div class="flow-result-score"><b>${fa(res.score)}</b><span>از ${fa(res.max_score)}</span><small>${fa(res.percent)}٪</small></div>
         </div>
         <div class="flow-criteria-results">
-          ${res.criteria.map((c) => `<div class="flow-criterion-result ${c.passed ? "pass" : "fail"}"><span class="fcr-ico">${ico(c.passed ? "check" : "x")}</span><div class="fcr-main"><b>${esc(c.label)}</b><small>${esc(c.message || (c.passed ? "برآورده شد." : "برآورده نشد."))}</small></div><span class="fcr-weight">${fa(c.passed ? c.weight : 0)} / ${fa(c.weight)}</span></div>`).join("")}
+          ${res.criteria.map((c) => `<div class="flow-criterion-result ${c.passed ? "pass" : "fail"}"><span class="fcr-ico">${ico(c.passed ? "check" : "x")}</span><div class="fcr-main"><b>${esc(c.label)}</b><small>${bidiHtml(c.message || (c.passed ? "برآورده شد." : "برآورده نشد."))}</small></div><span class="fcr-weight">${fa(c.passed ? c.weight : 0)} / ${fa(c.weight)}</span></div>`).join("")}
         </div>
         <div class="row" style="justify-content:flex-end;margin-top:16px"><button class="btn btn-primary" type="button" data-close>بازگشت</button></div>`, { wide: true });
       $("[data-close]", m.el).addEventListener("click", m.close);
